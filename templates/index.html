@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>DrawIO Agent</title>
+    <style>
+        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; margin: 0; padding: 0; display: flex; height: 100vh; background: #f0f2f5; }
+        .sidebar { width: 300px; background: #fff; border-right: 1px solid #ddd; padding: 20px; display: flex; flex-direction: column; }
+        .sidebar h2 { margin-top: 0; font-size: 1.2rem; }
+        .chat-history { flex: 1; overflow-y: auto; margin-bottom: 20px; border: 1px solid #eee; padding: 10px; border-radius: 4px; background: #fafafa; }
+        .msg { margin-bottom: 10px; padding: 8px; border-radius: 4px; font-size: 0.9rem; }
+        .msg.user { background: #e3f2fd; text-align: right; }
+        .msg.bot { background: #e8f5e9; }
+        .input-area { display: flex; gap: 10px; }
+        input[type="text"] { flex: 1; padding: 8px; border: 1px solid #ddd; border-radius: 4px; }
+        button { padding: 8px 16px; background: #1a73e8; color: white; border: none; border-radius: 4px; cursor: pointer; }
+        button:hover { background: #1557b0; }
+        .main-area { flex: 1; display: flex; flex-direction: column; background: #fff; }
+        iframe { flex: 1; border: none; width: 100%; height: 100%; }
+        .toolbar { padding: 10px; border-bottom: 1px solid #ddd; display: flex; gap: 10px; align-items: center; background: #f8f9fa; }
+        .file-list { margin-top: 20px; border-top: 1px solid #eee; padding-top: 10px; }
+        .file-item { padding: 5px; cursor: pointer; color: #1a73e8; }
+        .file-item:hover { text-decoration: underline; }
+    </style>
+</head>
+<body>
+
+<div class="sidebar">
+    <h2>DrawIO Agent</h2>
+    <div class="chat-history" id="chat">
+        <div class="msg bot">Hello! Describe a diagram, and I'll draw it for you.</div>
+    </div>
+    <div class="input-area">
+        <input type="text" id="prompt" placeholder="e.g. Draw a cloud architecture...">
+        <button onclick="sendMessage()">Send</button>
+    </div>
+
+    <div class="file-list">
+        <h3>Saved Diagrams</h3>
+        <div id="files">Loading...</div>
+    </div>
+</div>
+
+<div class="main-area">
+    <div class="toolbar">
+        <span>Current Diagram</span>
+        <input type="text" id="filename" placeholder="diagram_name" value="untitled">
+        <button onclick="saveDiagram()">Save to Cloud</button>
+        <button onclick="newDiagram()">New</button>
+    </div>
+    <!-- 
+        Using embed mode for draw.io
+        We can communicate via postMessage
+    -->
+    <iframe id="editor" src="https://embed.diagrams.net/?embed=1&ui=atlas&spin=0&proto=json"></iframe>
+</div>
+
+<script>
+    let currentXml = "";
+    const editor = document.getElementById('editor');
+
+    // Initial Load
+    window.addEventListener('load', () => {
+        loadFiles();
+    });
+
+    // Handle messages from draw.io
+    window.addEventListener('message', function(e) {
+        if (e.data.length > 0) {
+            try {
+                var msg = JSON.parse(e.data);
+                console.log("Draw.io Event:", msg.event);
+
+                if (msg.event == 'init') {
+                    // Editor is ready
+                    console.log("Draw.io Initialized!");
+                }
+                else if (msg.event == 'save') {
+                    console.log("Save event received (from editor UI):", msg);
+                    if (msg.xml) {
+                        saveToBackend(msg.xml);
+                    } else {
+                        // If user clicked Save but no XML, trigger export manually
+                        console.log("No XML in save event, triggering export...");
+                        saveDiagram(); 
+                    }
+                }
+                else if (msg.event == 'export') {
+                    console.log("Export event received:", msg);
+                    let content = msg.data || msg.xml;
+                    
+                    if (content && (content.startsWith("<") || content.startsWith("<?xml"))) {
+                        saveToBackend(content);
+                    } else {
+                        console.error("Export returned non-XML data:", content ? content.substring(0, 50) : "null");
+                        alert("Error: Export failed to return valid XML.");
+                    }
+                }
+                else if (msg.event == 'configure') {
+                    // Configure editor if needed
+                    e.source.postMessage(JSON.stringify({action: 'configure', config: {}}), '*');
+                }
+            } catch (err) {
+                // Ignore non-json messages
+            }
+        }
+    });
+
+    async function sendMessage() {
+        const input = document.getElementById('prompt');
+        const text = input.value;
+        if (!text) return;
+
+        addMsg('user', text);
+        console.log("Sending prompt:", text);
+        
+        // Clear input immediately
+        input.value = '';
+        addMsg('bot', 'Drawing...');
+
+        try {
+            console.log("Fetching /api/chat...");
+            const res = await fetch('/api/chat', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({message: text})
+            });
+            
+            if (!res.ok) {
+                const errText = await res.text();
+                console.error("API Error:", res.status, errText);
+                addMsg('bot', 'Error: ' + res.status + ' ' + errText);
+                return;
+            }
+
+            const data = await res.json();
+            console.log("API Response:", data);
+            
+            if (data.xml) {
+                currentXml = data.xml;
+                console.log("Received XML length:", currentXml.length);
+                
+                // Correctly load XML into Draw.io embed
+                // The 'load' action expects the XML string in the 'xml' field.
+                const iframe = document.getElementById('editor');
+                iframe.contentWindow.postMessage(JSON.stringify({
+                    action: 'load', 
+                    xml: currentXml,
+                    autosave: 1
+                }), '*');
+
+                console.log("Sent XML via postMessage to iframe.");
+                addMsg('bot', 'Diagram generated! Rendering...');
+            } else if (data.error) {
+                console.error("Backend returned error:", data.error);
+                addMsg('bot', 'Error: ' + data.error);
+            }
+        } catch (e) {
+            console.error("Network/JS Error:", e);
+            addMsg('bot', 'Network Error: ' + e.message);
+        }
+    }
+
+    async function saveDiagram() {
+        // Use export to guarantee we get the XML content
+        console.log("Requesting XML export...");
+        editor.contentWindow.postMessage(JSON.stringify({action: 'export', format: 'xml', spin: 'Saving...'}), '*');
+    }
+
+    async function saveToBackend(xml) {
+        const filename = document.getElementById('filename').value;
+        const res = await fetch('/api/save', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({filename: filename, xml: xml})
+        });
+        const data = await res.json();
+        if (data.status === 'saved') {
+            alert('Saved successfully!');
+            loadFiles();
+        } else {
+            alert('Save failed: ' + data.error);
+        }
+    }
+
+    async function loadFiles() {
+        const res = await fetch('/api/files');
+        const files = await res.json();
+        const container = document.getElementById('files');
+        container.innerHTML = '';
+        files.forEach(f => {
+            const div = document.createElement('div');
+            div.className = 'file-item';
+            div.innerText = f.name;
+            div.onclick = () => loadDiagram(f.name);
+            container.appendChild(div);
+        });
+    }
+
+    async function loadDiagram(name) {
+        console.log("Loading diagram:", name);
+        try {
+            const res = await fetch('/api/load/' + name);
+            if (!res.ok) throw new Error(res.statusText);
+            
+            const data = await res.json();
+            if (data.xml) {
+                console.log("Injecting XML from load (preview):", data.xml.substring(0, 200));
+                const win = document.getElementById('editor').contentWindow;
+                win.postMessage(JSON.stringify({
+                    action: 'load',
+                    xml: data.xml,
+                    autosave: 1
+                }), '*');
+                
+                document.getElementById('filename').value = name.replace('.xml', '');
+                addMsg('bot', `Loaded ${name}`);
+            }
+        } catch (e) {
+            console.error("Load Error:", e);
+            addMsg('bot', "Failed to load: " + e.message);
+        }
+    }
+
+    function newDiagram() {
+        editor.src = "https://embed.diagrams.net/?embed=1&ui=atlas&proto=json";
+        document.getElementById('filename').value = "untitled";
+    }
+
+    function addMsg(role, text) {
+        const div = document.createElement('div');
+        div.className = `msg ${role}`;
+        div.innerText = text;
+        document.getElementById('chat').appendChild(div);
+    }
+</script>
+
+</body>
+</html>
